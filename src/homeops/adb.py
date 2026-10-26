@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import math
 import posixpath
 import re
 import shlex
 import stat
 import subprocess
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 
@@ -86,6 +87,25 @@ _STAT = (
 stat -c '%d:%i:%s:%Y:%Z:%f|%y|%z' -- "$path"
 """
 )
+# Newline input is safe only after every path has passed _validate_media_path.
+# Bounds keep the remote stat argv comfortably below Android's argument limit.
+METADATA_BATCH_FILES = 512
+METADATA_BATCH_BYTES = 32768
+_STAT_BATCH = (
+    _READ_PATH
+    + r"""
+set --
+while IFS= read -r path; do
+    resolved=$(realpath -- "$path") || exit 82
+    [ "$resolved" = "$base/${path#/sdcard/}" ] || exit 83
+    test -f "$path" && ! test -L "$path" || exit 86
+    set -- "$@" "$path"
+done
+[ "$#" -gt 0 ] || exit 93
+printf 'METADATA\n'
+stat -c '%d:%i:%s:%Y:%Z:%f|%y|%z' -- "$@"
+"""
+)
 _HASH = (
     _READ_PATH
     + r"""
@@ -157,6 +177,7 @@ def _command_failure(operation: str, result: subprocess.CompletedProcess[str]) -
         90: "file changed; metadata revalidation failed",
         91: "missing expected metadata",
         92: "no available regular system file for metadata probe",
+        93: "empty metadata batch",
         126: "command could not be executed; check permissions and executable format",
         127: "required command is unavailable",
     }
@@ -176,15 +197,34 @@ class Adb:
         self,
         executable: str = "adb",
         runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+        *,
+        command_timeout: float = 120,
+        hash_timeout: float = 1800,
+        discovery_timeout: float = 15,
     ):
+        for value in (command_timeout, hash_timeout, discovery_timeout):
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError("ADB timeouts must be finite positive seconds")
         self.executable = executable
         self.runner = runner or subprocess.run
+        self.command_timeout = command_timeout
+        self.hash_timeout = hash_timeout
+        self.discovery_timeout = discovery_timeout
 
     def devices(self) -> list[Device]:
         try:
             result = self.runner(
-                [self.executable, "devices"], capture_output=True, text=True, check=False
+                [self.executable, "devices"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=self.discovery_timeout,
             )
+        except subprocess.TimeoutExpired as exc:
+            raise AdbError(
+                f"ADB device discovery timed out after {self.discovery_timeout:g}s; "
+                "check the USB connection and debugging authorization, then retry"
+            ) from exc
         except OSError as exc:
             raise AdbError(f"ADB is unavailable: {exc}") from exc
         if result.returncode:
@@ -225,6 +265,16 @@ class Adb:
         self._validate_media_path(path, allow_base=True)
         if not serial or any(ord(char) < 33 for char in serial):
             raise AdbError("invalid Android device identity")
+        operation = {
+            _LIST: "Android directory enumeration",
+            _INVENTORY: "Android media inventory",
+            _STAT: "Android file metadata",
+            _STAT_BATCH: "Android batched metadata collection",
+            _HASH: "Android SHA-256 verification",
+            _DELETE: "Android deletion",
+            _PROTOCOL_CHECK: "Android protocol probe",
+        }.get(program, "Android shell command")
+        timeout = self.hash_timeout if program == _HASH else self.command_timeout
         try:
             result = self.runner(
                 [self.executable, "-s", serial, "shell", "-T", "sh", "-c", shlex.quote(program)],
@@ -232,18 +282,21 @@ class Adb:
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=timeout,
             )
+        except subprocess.TimeoutExpired as exc:
+            detail = (
+                "A timed-out deletion has unknown outcome; inspect its journal before retrying."
+                if program == _DELETE
+                else "Check the unlocked Pixel and USB connection, then rerun verification."
+            )
+            raise AdbError(
+                f"{operation} timed out after {timeout:g}s; incomplete output was discarded. "
+                + detail
+            ) from exc
         except OSError as exc:
             raise AdbError(f"ADB operation failed: {exc}") from exc
         if result.returncode or result.stderr:
-            operation = {
-                _LIST: "Android directory enumeration",
-                _INVENTORY: "Android media inventory",
-                _STAT: "Android file metadata",
-                _HASH: "Android SHA-256 verification",
-                _DELETE: "Android deletion",
-                _PROTOCOL_CHECK: "Android protocol probe",
-            }.get(program, "Android shell command")
             raise _command_failure(operation, result)
         return result.stdout
 
@@ -264,35 +317,109 @@ class Adb:
             results.append(absolute)
         return results
 
-    def _root_exists(self, serial: str, root: str) -> bool:
+    def _root_exists(
+        self, serial: str, root: str, cache: dict[str, list[str]] | None = None
+    ) -> bool:
         # Successful complete parent enumeration proves absence; a failed test -e cannot.
         parent = "/sdcard"
         for component in root.split("/"):
-            children = self._paths(serial, parent, recursive=False)
+            if cache is not None and parent in cache:
+                children = cache[parent]
+            else:
+                children = self._paths(serial, parent, recursive=False)
+                if cache is not None:
+                    cache[parent] = children
             parent += "/" + component
             if parent not in children:
                 return False
         return True
 
-    def inventory_with_coverage(self, serial: str, roots: Sequence[str]) -> RemoteInventory:
+    @staticmethod
+    def _batches(paths: Sequence[str]) -> Iterator[list[str]]:
+        batch: list[str] = []
+        size = 0
+        for path in paths:
+            Adb._validate_media_path(path)
+            length = len(path.encode("utf-8")) + 1
+            if length > METADATA_BATCH_BYTES:
+                raise AdbError("Android metadata path exceeds safe batch size")
+            if batch and (
+                len(batch) == METADATA_BATCH_FILES or size + length > METADATA_BATCH_BYTES
+            ):
+                yield batch
+                batch, size = [], 0
+            batch.append(path)
+            size += length
+        if batch:
+            yield batch
+
+    def _metadata_batch(self, serial: str, root: str, paths: list[str]) -> list[RemoteFile]:
+        for path in paths:
+            self._validate_media_path(path)
+            if not path.startswith(root + "/"):
+                raise AdbError("metadata batch escapes inventory root")
+        output = self._program(serial, _STAT_BATCH, root, "".join(path + "\n" for path in paths))
+        records = output.split("\n")
+        if records[0] != "METADATA" or records[-1] != "" or len(records) != len(paths) + 2:
+            raise AdbError("unsupported or incomplete Android metadata batch response")
+        return [RemoteFile(path, self._metadata(raw)[2]) for path, raw in zip(paths, records[1:-1])]
+
+    def inventory_with_coverage(
+        self, serial: str, roots: Sequence[str], *, progress: Callable[[dict], None] | None = None
+    ) -> RemoteInventory:
         roots = validate_roots(roots)
         files: dict[str, RemoteFile] = {}
         coverage = []
-        for root in roots:
+        parents: dict[str, list[str]] = {}
+
+        def emit(
+            stage: str,
+            message: str,
+            completed: int = 0,
+            total: int | None = None,
+            error: str | None = None,
+        ):
+            if progress:
+                progress(
+                    {
+                        "stage": stage,
+                        "message": message,
+                        "completed": completed,
+                        "total": total,
+                        "coverage": [dict(item) for item in coverage],
+                        "error": error,
+                    }
+                )
+
+        for index, root in enumerate(roots, 1):
+            coverage.append({"root": root, "status": "in-progress"})
             try:
-                if not self._root_exists(serial, root):
-                    coverage.append({"root": root, "status": "absent-optional"})
+                emit(
+                    "Android inventory",
+                    f"directory enumeration: root {index}/{len(roots)} ({root})",
+                )
+                if not self._root_exists(serial, root, parents):
+                    coverage[-1] = {"root": root, "status": "absent-optional"}
+                    emit("Android inventory", f"optional root absent ({root})", index, len(roots))
                     continue
                 paths = self._paths(serial, "/sdcard/" + root, recursive=True)
-                for path in paths:
-                    try:
-                        size = self.file_size(serial, path)
-                    except AdbError:
-                        size = None
-                    files[path] = RemoteFile(path, size)
-                coverage.append({"root": root, "status": "complete"})
+                # Each configured root gets full evidence, even when roots overlap.
+                pending = list(dict.fromkeys(paths))
+                done = 0
+                emit("Android metadata", f"collecting sizes ({root})", done, len(pending))
+                for batch in self._batches(pending):
+                    for item in self._metadata_batch(serial, "/sdcard/" + root, batch):
+                        files[item.path] = item
+                    done += len(batch)
+                    emit("Android metadata", f"collected sizes ({root})", done, len(pending))
+                coverage[-1] = {"root": root, "status": "complete"}
             except AdbError as exc:
-                coverage.append({"root": root, "status": "error-incomplete", "error": str(exc)})
+                coverage[-1] = {"root": root, "status": "error-incomplete", "error": str(exc)}
+            error = coverage[-1].get("error")
+            message = f"root {root}: {coverage[-1]['status']}"
+            if error:
+                message += f"; {error}"
+            emit("Android inventory", message, index, len(roots), error=error)
         return RemoteInventory(list(files.values()), coverage)
 
     def inventory(self, serial: str, roots: Sequence[str]) -> list[RemoteFile]:

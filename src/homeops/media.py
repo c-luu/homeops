@@ -168,22 +168,31 @@ def match_files(
     *,
     source_hasher: Callable[[MediaFile], MediaFile] | None = None,
     on_progress: Callable[[list[dict[str, object]]], None] | None = None,
+    on_hash_progress: Callable[[str, int, int], None] | None = None,
 ) -> list[dict[str, object]]:
     # Mac candidates drive both the results and the size buckets hashed on Android.
     sources = list({item.path: item for item in sources}.values())
     backups = list({item.path: item for item in backups}.values())
     sizes = {item.size for item in backups if item.accessible and item.size is not None}
     remote_hash = source_hasher or hash_file
-    for item in sources:
-        if item.accessible and item.size in sizes:
-            remote_hash(item)
-            if not item.sha256 or not DIGEST.fullmatch(item.sha256):
-                item.accessible = False
-                item.error = item.error or "missing or invalid remote SHA-256"
+    remote_candidates = [item for item in sources if item.accessible and item.size in sizes]
+    if on_hash_progress:
+        on_hash_progress("Android SHA-256", 0, len(remote_candidates))
+    for index, item in enumerate(remote_candidates, 1):
+        remote_hash(item)
+        if not item.sha256 or not DIGEST.fullmatch(item.sha256):
+            item.accessible = False
+            item.error = item.error or "missing or invalid remote SHA-256"
+        if on_hash_progress:
+            on_hash_progress("Android SHA-256", index, len(remote_candidates))
     remote_sizes = {item.size for item in sources}
-    for item in backups:
-        if item.accessible and item.size in remote_sizes:
-            hash_file(item)
+    local_candidates = [item for item in backups if item.accessible and item.size in remote_sizes]
+    if on_hash_progress:
+        on_hash_progress("Mac SHA-256", 0, len(local_candidates))
+    for index, item in enumerate(local_candidates, 1):
+        hash_file(item)
+        if on_hash_progress:
+            on_hash_progress("Mac SHA-256", index, len(local_candidates))
     local_groups = Counter(
         (item.size, item.sha256)
         for item in backups

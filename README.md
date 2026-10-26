@@ -168,6 +168,19 @@ unrelated Pixel inventory never becomes eligible independently of a local file.
 
 ### Guided review and detailed reports
 
+Verification progress appears on stderr in both guided cleanup and advanced
+`android backup verify`. A normal terminal shows a live spinner, elapsed time,
+the current root, metadata batch counts, Android and Mac SHA-256 file counts,
+and completion. Redirected/noninteractive runs print progress lines instead.
+Guided cleanup also shows its separate read-only plan revalidation. Detailed
+reports and the existing summary remain available for scripts and review.
+
+The verification checkpoint records the current phase, counts, update time,
+and partial root coverage while inventory is running. Zero processed matches
+during inventory is expected; inspect its `progress` field. `complete` remains
+false until verification finishes. An interrupted checkpoint cannot authorize
+cleanup, and failed inventory produces zero eligible actions.
+
 After one-time setup, the routine entry point is:
 
 ```bash
@@ -207,6 +220,51 @@ and a content fingerprint. Legacy v1 and incomplete reports/plans cannot
 authorize deletion: rerun verification and planning. Operational artifacts stay
 outside the LocalSend folder. Explicit `--config` keeps reports/plans with that
 configuration's local state; advanced output overrides remain available.
+
+### Inventory performance and timeouts
+
+Android inventory still enumerates every configured root completely, including
+files with renamed or unrelated extensions that might contain duplicate video
+content. Successful parent-directory listings are reused within one inventory
+run. Metadata is collected in batches of at most 512 paths and 32 KiB of UTF-8
+path input, using one read-only ADB shell and one multi-file Toybox `stat` call
+per batch. Paths remain stdin data; canonical-path and regular-file checks
+still run for every file. Each metadata response must contain exactly one
+valid record per requested path. Partial output, stderr, malformed records,
+and failed commands mark root coverage incomplete. Hashing is skipped when
+inventory evidence is incomplete.
+
+File size limits hashing to possible LocalSend matches. SHA-256, duplicate
+content detection across all configured roots, metadata checks around hashing,
+and immediate pre-deletion validation of both copies are preserved. File
+extensions are never used to discard potential Android duplicates.
+
+The reproducible synthetic benchmark uses 20,000 regular files, 5,000 in each
+of four roots, with ordinary-length filenames:
+
+| Inventory implementation | Parent listings | Root enumerations | Metadata calls | Total ADB subprocesses |
+| --- | ---: | ---: | ---: | ---: |
+| Original per-file implementation | 4 | 4 | 20,000 | 20,008 |
+| Batched implementation | 1 | 4 | 40 | 45 |
+
+This is a measured 99.8% reduction in inventory subprocesses. Counts exclude
+device discovery, candidate SHA-256 reads, and the separate plan revalidation.
+Long paths can require more batches. Reproduce the inventory-only measurement
+in the developer environment with `python tests/test_inventory_performance.py`;
+it uses synthetic data and never contacts a device. The regression suite also
+checks 118 Mac candidates against 20,000 Android files, including a renamed
+duplicate outside the first root. Subprocess counts do not measure physical
+Pixel hashing throughput.
+
+ADB subprocess timeouts are explicit: 15 seconds for device discovery, 120
+seconds per directory/metadata/protocol command, and 1,800 seconds per Android
+SHA-256 read. Timeout errors identify the operation and limit. Partial output
+is discarded and cannot establish coverage or a verified match. Check the
+unlocked Pixel and USB connection, then rerun read-only verification after a
+timeout. A timeout during a separately approved deletion remains an unknown
+journal outcome; it never triggers an automatic retry. Python callers can
+supply finite positive `discovery_timeout`, `command_timeout`, and
+`hash_timeout` seconds to `Adb` when different limits are needed.
 
 ### Enable permanent deletion
 

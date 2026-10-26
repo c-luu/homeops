@@ -12,6 +12,7 @@ from .cleanup import CleanupError, create_plan, revalidate, validate_plan
 from .config import ConfigError, load_config, write_config
 from .executor import execute_plan_file, unresolved_journals
 from .media import resolve_scope
+from .progress import VerificationProgress
 from .reports import save_verification, summary_lines
 from .state import atomic_json, check_artifacts, paths_for_config, state_paths
 from .verification import verify_media
@@ -149,12 +150,14 @@ def _verify_run(
         f"Verifying LocalSend scope: {scope}; configured destination: {root}; "
         f"{'recursive' if selected.recursive else 'top-level only'}"
     )
-    report = verify_media(
-        selected,
-        Adb(),
-        within=within,
-        checkpoint=lambda data: atomic_json(paths.verification_checkpoint, data),
-    )
+    with VerificationProgress() as progress:
+        report = verify_media(
+            selected,
+            Adb(),
+            within=within,
+            checkpoint=lambda data: atomic_json(paths.verification_checkpoint, data),
+            on_progress=progress,
+        )
     payload = create_plan(report, destination_root=selected.destination, profile=selected)
     save_verification(report, output, payload)
     return selected, config_path, paths, report, payload, output
@@ -201,7 +204,42 @@ def guided_cleanup(
             config, profile, None, within, plan_output=plan_output
         )
         atomic_json(plan_output, payload)
-        revalidate(payload, profile=selected, source_check=_source_check(Adb(), payload["device"]))
+        with VerificationProgress() as progress:
+            done = 0
+            total = len(payload["files"])
+            source_check = _source_check(Adb(), payload["device"])
+            progress(
+                {
+                    "stage": "Plan revalidation",
+                    "message": "checking both copies",
+                    "completed": 0,
+                    "total": total,
+                }
+            )
+
+            def reviewed_check(path, size, digest):
+                nonlocal done
+                progress(
+                    {
+                        "stage": "Plan revalidation",
+                        "message": "checking both copies",
+                        "completed": done,
+                        "total": total,
+                    }
+                )
+                result = source_check(path, size, digest)
+                done += 1
+                progress(
+                    {
+                        "stage": "Plan revalidation",
+                        "message": "checked both copies",
+                        "completed": done,
+                        "total": total,
+                    }
+                )
+                return result
+
+            revalidate(payload, profile=selected, source_check=reviewed_check)
         _review(report, payload)
         typer.echo(f"Detailed reports: {output} and {output.with_suffix('.txt')}")
         typer.echo(f"Reviewed plan: {plan_output}")

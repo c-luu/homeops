@@ -3,7 +3,7 @@ from subprocess import CompletedProcess
 
 import pytest
 
-from homeops.adb import _INVENTORY, _LIST, _STAT, Adb, AdbError
+from homeops.adb import _INVENTORY, _LIST, _STAT_BATCH, Adb, AdbError
 
 META = "1:2:5:100:100:81a4" + "|2026-01-01 00:00:00.000000001 +0000" * 2
 
@@ -27,20 +27,21 @@ def test_remote_inventory_paths_are_data_and_framed():
 
     def runner(args, **kwargs):
         calls.append((args, kwargs["input"]))
-        assert args[-1] in {shlex.quote(_LIST), shlex.quote(_INVENTORY), shlex.quote(_STAT)}
+        assert args[-1] in {shlex.quote(_LIST), shlex.quote(_INVENTORY), shlex.quote(_STAT_BATCH)}
         if args[-1] == shlex.quote(_LIST):
             output = "DIRECTORY\x00./DCIM\x00"
         elif args[-1] == shlex.quote(_INVENTORY):
             output = "FILES\x00./" + name + "\x00"
         else:
-            output = META + "\n"
+            output = "METADATA\n" + META + "\n"
         return CompletedProcess(args, 0, output, "")
 
     result = Adb(runner=runner).inventory_with_coverage("fixture", ["DCIM", "Movies"])
     assert result.files[0].path == "/sdcard/DCIM/" + name
     assert result.files[0].size == 5
     assert result.coverage[1]["status"] == "absent-optional"
-    assert calls[-1][1] == "/sdcard\n"
+    assert calls[0][1] == "/sdcard\n"
+    assert calls[-1][1] == "/sdcard/DCIM\n/sdcard/DCIM/" + name + "\n"
     assert all(name not in argument for args, _ in calls for argument in args)
 
 

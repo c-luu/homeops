@@ -57,8 +57,8 @@ def test_manual_arrivals_to_reviewed_pixel_only_cleanup(
     }
 
     class FixtureAdb(MemoryAdb):
-        def inventory_with_coverage(self, serial, roots):
-            inventory = super().inventory_with_coverage(serial, roots)
+        def inventory_with_coverage(self, serial, roots, *, progress=None):
+            inventory = super().inventory_with_coverage(serial, roots, progress=progress)
             inventory.coverage[-1]["status"] = "absent-optional"
             return inventory
 

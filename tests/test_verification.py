@@ -24,7 +24,7 @@ class FakeAdb:
     def find_single_authorized(self):
         return Device("fixture-device", "device")
 
-    def inventory_with_coverage(self, serial, roots):
+    def inventory_with_coverage(self, serial, roots, *, progress=None):
         return RemoteInventory(self.files, self.coverage)
 
     def hash_file(self, serial, path):
@@ -107,7 +107,7 @@ class MemoryAdb(FakeAdb):
     def find_single_authorized(self):
         return Device(self.serial, "device")
 
-    def inventory_with_coverage(self, serial, roots):
+    def inventory_with_coverage(self, serial, roots, *, progress=None):
         return RemoteInventory(
             [RemoteFile(path, len(data)) for path, data in self.data.items()],
             [{"root": root, "status": "complete"} for root in roots],

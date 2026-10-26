@@ -26,7 +26,7 @@ def test_summary_counts_units_and_details(tmp_path):
     }
 
     class ContentAdb(FakeAdb):
-        def inventory_with_coverage(self, serial, roots):
+        def inventory_with_coverage(self, serial, roots, *, progress=None):
             return RemoteInventory(
                 [RemoteFile(path, len(data)) for path, data in contents.items()], self.coverage
             )

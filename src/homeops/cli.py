@@ -13,6 +13,7 @@ from .config import ConfigError, load_config, write_config
 from .executor import execute_plan_file, unresolved_journals
 from .media import resolve_scope
 from .progress import VerificationProgress
+from .reading import ReadingError, convert_article, convert_markdown, reading_config, validate_epub
 from .reports import save_verification, summary_lines
 from .state import atomic_json, check_artifacts, paths_for_config, state_paths
 from .verification import verify_media
@@ -21,9 +22,68 @@ app = typer.Typer(help="Safe, reproducible personal operations.")
 android = typer.Typer()
 backup = typer.Typer()
 cleanup = typer.Typer()
+reading = typer.Typer(help="Convert local and web reading material to EPUB.")
 app.add_typer(android, name="android")
 android.add_typer(backup, name="backup")
 android.add_typer(cleanup, name="cleanup")
+app.add_typer(reading, name="reading")
+
+
+@reading.command("markdown")
+def reading_markdown(
+    source: Path = typer.Argument(..., exists=True, dir_okay=False),
+    output_dir: Path | None = typer.Option(None, "--output-dir"),
+    title: str | None = typer.Option(None, "--title"),
+    author: str | None = typer.Option(None, "--author"),
+    pandoc: str = typer.Option("pandoc", "--pandoc"),
+) -> None:
+    try:
+        result = convert_markdown(
+            source,
+            title=title,
+            author=author,
+            config=reading_config(output_dir=output_dir, pandoc=pandoc),
+        )
+        typer.echo(f"Converted EPUB: {result.output}")
+        typer.echo(f"Metadata: {result.metadata}")
+    except ReadingError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+@reading.command("article")
+def reading_article(
+    url: str = typer.Argument(...),
+    output_dir: Path | None = typer.Option(None, "--output-dir"),
+    title: str | None = typer.Option(None, "--title"),
+    author: str | None = typer.Option(None, "--author"),
+    pandoc: str = typer.Option("pandoc", "--pandoc"),
+) -> None:
+    try:
+        result = convert_article(
+            url,
+            title=title,
+            author=author,
+            config=reading_config(output_dir=output_dir, pandoc=pandoc),
+        )
+        typer.echo(f"Converted EPUB: {result.output}")
+        typer.echo(f"Source: {result.source}")
+        typer.echo(f"Metadata: {result.metadata}")
+    except ReadingError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+@reading.command("validate")
+def reading_validate(
+    epub: Path = typer.Argument(..., exists=True, dir_okay=False),
+    epubcheck: str | None = typer.Option(None, "--epubcheck"),
+) -> None:
+    try:
+        status = validate_epub(epub, executable=epubcheck)
+        typer.echo(f"EPUBCheck: {status}; reader compatibility: unverified")
+        if status == "failed":
+            raise typer.Exit(1)
+    except ReadingError as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
 @app.command()

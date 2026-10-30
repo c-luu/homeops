@@ -62,6 +62,61 @@ homeops --help
 If the Mac uses another supported Python executable, substitute it for
 `python3.12`; do not reuse a `.venv` created on another machine.
 
+## Local EPUB reading
+
+HomeOps can create portable EPUBs locally without a server. Pandoc is required
+for Markdown conversion; article conversion additionally requires Trafilatura.
+These workstation tools are intentionally optional and should be installed and
+owned by the `mac-dotfiles` workstation bootstrap rather than by HomeOps.
+
+Convert a Markdown document while preserving headings, a table of contents,
+relative images, code blocks, and optional metadata:
+
+```bash
+homeops reading markdown ./docs/architecture.md \
+  --title "Architecture Notes" \
+  --author "HomeOps" \
+  --output-dir "$HOME/Library/Application Support/HomeOps/reading"
+```
+
+Convert one explicitly selected article URL:
+
+```bash
+homeops reading article "https://example.com/article" \
+  --output-dir "$HOME/Library/Application Support/HomeOps/reading"
+```
+
+The commands never overwrite an existing EPUB implicitly. They write a
+collision-safe `.epub` filename and a JSON sidecar containing source
+provenance, metadata, tool results, and warnings. Local Markdown conversion
+does not require network access. Remote article conversion is bounded by
+timeouts, response and asset limits, and redirect limits; it does not crawl
+websites or execute downloaded scripts. A fetch or extraction failure does not
+produce a successful EPUB.
+
+EPUBCheck is optional and independent of conversion:
+
+```bash
+homeops reading validate ./book.epub --epubcheck /path/to/epubcheck
+```
+
+Validation reports standards conformance only. It does not establish rendering
+compatibility with CrossPoint, the XTEINK X3, or any other reader; that requires
+separate testing on the target device. A DRM-free Project Gutenberg EPUB can
+be inspected with the same validation command, while OWASP RAD-TM Markdown and
+the DORA and receipt-printer articles can be supplied as local or explicitly
+selected acceptance inputs. Do not commit downloaded books, article content,
+generated EPUBs, sidecars, or private paths.
+
+### Future documentation books
+
+A later workflow will accept an explicit manifest of ordered Markdown chapters,
+including nested documentation directories, relative images, and internal
+cross-references. It will warn about unresolved references and evaluate
+optional Mermaid rendering only after confirming Pandoc is insufficient. The
+MVP does not recursively crawl repositories or publish an entire repository by
+default.
+
 ## Pixel LocalSend verification and cleanup
 
 This is the setup and operating procedure for the initial Android module. It

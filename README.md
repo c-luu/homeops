@@ -79,6 +79,26 @@ homeops reading markdown ./docs/architecture.md \
   --output-dir "$HOME/Library/Application Support/HomeOps/reading"
 ```
 
+For dense technical documents targeted at the XTEINK X3 (CrossPoint Reader),
+use the optional `--profile x3` mode. It pre-renders top-level `mermaid`
+fences to high-contrast PNGs with `mmdc` (Mermaid CLI) and renders the staged
+`.qmd` to a reflowable EPUB with `quarto --no-execute` and minimal CSS,
+preserving the original Markdown file, valid same-document heading-anchor
+links, semantic table text, and offline execution:
+
+```bash
+homeops reading markdown ./docs/architecture.md \
+  --profile x3 \
+  --title "Architecture Notes" \
+  --output-dir "$HOME/Library/Application Support/HomeOps/reading"
+```
+
+`--profile x3` requires optional workstation tools (`quarto`, `mmdc`, and its
+Puppeteer headless browser) declared in `mac-dotfiles` rather than as HomeOps
+Python dependencies. Omit `--profile` to keep the default Pandoc path. Profile
+outputs use a distinct filename fingerprint so they do not overwrite or collide
+with default exports.
+
 Convert one explicitly selected article URL:
 
 ```bash
@@ -107,6 +127,18 @@ be inspected with the same validation command, while OWASP RAD-TM Markdown and
 the DORA and receipt-printer articles can be supplied as local or explicitly
 selected acceptance inputs. Do not commit downloaded books, article content,
 generated EPUBs, sidecars, or private paths.
+
+### Physical X3 acceptance checklist
+
+Conversion success and EPUBCheck pass status are separate from physical-device
+acceptance. Before considering an X3 export verified:
+
+1. Validate the EPUB with `homeops reading validate` (if `epubcheck` is installed).
+2. Inspect the EPUB in Calibre's ebook viewer for TOC destinations, same-document
+   anchor jumps, embedded Mermaid PNGs, local images, tables, and code wrapping.
+3. Transfer the EPUB to the target XTEINK X3 via the CrossPoint workflow and
+   confirm that TOC entries navigate to the intended sections and that body text,
+   diagrams, tables, and code are readable at normal reading settings.
 
 ### Future documentation books
 

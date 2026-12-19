@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import urllib.error
@@ -25,6 +26,8 @@ class ReadingError(ValueError):
 class ReadingConfig:
     output_dir: Path
     pandoc: str = "pandoc"
+    quarto: str = "quarto"
+    mmdc: str = "mmdc"
     epubcheck: str | None = None
     timeout: float = 20.0
     max_download_bytes: int = 10_000_000
@@ -49,6 +52,7 @@ class ConversionResult:
     metadata: Path | None
     title: str
     source: str
+    profile: str | None = None
     warnings: list[str] = field(default_factory=list)
     error: str | None = None
     validation_status: str = "not-requested"
@@ -60,6 +64,8 @@ def reading_config(
     *,
     output_dir: Path | None = None,
     pandoc: str = "pandoc",
+    quarto: str = "quarto",
+    mmdc: str = "mmdc",
     epubcheck: str | None = None,
     timeout: float = 20.0,
     max_download_bytes: int = 10_000_000,
@@ -71,6 +77,8 @@ def reading_config(
     return ReadingConfig(
         output_dir=(output_dir or default_root() / "reading").expanduser().resolve(),
         pandoc=pandoc,
+        quarto=quarto,
+        mmdc=mmdc,
         epubcheck=epubcheck,
         timeout=timeout,
         max_download_bytes=max_download_bytes,
@@ -111,18 +119,21 @@ def run_tool(
     args: list[str],
     *,
     timeout: float,
+    cwd: Path | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> subprocess.CompletedProcess[str]:
     command = [executable, *args]
+    kwargs: dict[str, Any] = {
+        "check": False,
+        "capture_output": True,
+        "text": True,
+        "timeout": timeout,
+        "shell": False,
+    }
+    if cwd is not None:
+        kwargs["cwd"] = cwd
     try:
-        return runner(
-            command,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            shell=False,
-        )
+        return runner(command, **kwargs)
     except FileNotFoundError as exc:
         raise ReadingError(f"required tool is not installed: {executable}") from exc
     except subprocess.TimeoutExpired as exc:
@@ -200,17 +211,333 @@ def _write_metadata(result: ConversionResult, output_dir: Path) -> Path:
     return metadata
 
 
+_X3_CSS = """body {
+  margin: 0.5em;
+  line-height: 1.45;
+}
+h1, h2, h3, h4, h5, h6 {
+  line-height: 1.25;
+  margin-top: 1.1em;
+  margin-bottom: 0.4em;
+}
+pre, code {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+img, svg {
+  max-width: 100%;
+  height: auto;
+}
+table {
+  border-collapse: collapse;
+  max-width: 100%;
+}
+th, td {
+  border: 1px solid #999;
+  padding: 0.25em 0.4em;
+  vertical-align: top;
+}
+"""
+
+
+def _resolve_executable(executable: str, fallbacks: tuple[str, ...] = ()) -> str:
+    """Resolve an executable from PATH or known macOS fallback locations."""
+    if shutil.which(executable):
+        return executable
+    for candidate in fallbacks:
+        if os.access(candidate, os.X_OK):
+            return candidate
+    return executable
+
+
+def _strip_frontmatter(content: str) -> str:
+    """Remove leading YAML frontmatter so staged Quarto metadata remains controlled."""
+    lines = content.splitlines(keepends=True)
+    if not lines or lines[0].strip() != "---":
+        return content
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() in {"---", "..."}:
+            return "".join(lines[idx + 1 :])
+    return content
+
+
+def _pandoc_heading_slug(text: str) -> str:
+    """Approximate Pandoc's auto_identifiers slug for a heading line."""
+    cleaned = re.sub(r"`([^`]*)`", r"\1", text)
+    cleaned = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", cleaned)
+    cleaned = re.sub(r"[^\w\s-]", "", cleaned.lower())
+    cleaned = re.sub(r"\s+", "-", cleaned).strip("-")
+    cleaned = re.sub(r"^[^a-z]+", "", cleaned)
+    return cleaned or "section"
+
+
+def _collect_heading_anchors(content: str) -> set[str]:
+    """Collect explicit and Pandoc-style heading anchor IDs outside code fences."""
+    anchors: set[str] = set()
+    seen_slugs: dict[str, int] = {}
+    fence: tuple[str, int] | None = None
+    for line in content.splitlines():
+        fence_match = re.match(r"^(`{3,}|~{3,})", line)
+        if fence_match:
+            marker = fence_match.group(1)
+            if fence is None:
+                fence = (marker[0], len(marker))
+                continue
+            if marker[0] == fence[0] and len(marker) >= fence[1] and line.strip() == marker:
+                fence = None
+                continue
+        if fence is not None:
+            continue
+        heading_match = re.match(r"^#{1,6}\s+(.+?)\s*$", line)
+        if not heading_match:
+            continue
+        raw = heading_match.group(1)
+        explicit = re.search(r"\{#([A-Za-z0-9_.:-]+)\}\s*$", raw)
+        if explicit:
+            anchors.add(explicit.group(1))
+            raw = raw[: explicit.start()].strip()
+        base = _pandoc_heading_slug(raw)
+        count = seen_slugs.get(base, 0)
+        seen_slugs[base] = count + 1
+        anchors.add(base if count == 0 else f"{base}-{count}")
+    return anchors
+
+
+def _render_top_level_mermaid(
+    content: str,
+    workspace: Path,
+    *,
+    config: ReadingConfig,
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> tuple[str, list[dict[str, Any]]]:
+    """Render top-level Mermaid fences to staged PNGs while leaving nested examples literal."""
+    lines = content.splitlines(keepends=True)
+    out_lines: list[str] = []
+    mmdc_exec = _resolve_executable(config.mmdc)
+    rendered: list[dict[str, Any]] = []
+    outer_fence: tuple[str, int] | None = None
+    i = 0
+    diagram_idx = 0
+    while i < len(lines):
+        line = lines[i]
+        if outer_fence is None:
+            mermaid_match = re.match(r"^(`{3,}|~{3,})\s*mermaid\s*$", line)
+            if mermaid_match:
+                marker = mermaid_match.group(1)
+                fchar, flen = marker[0], len(marker)
+                i += 1
+                body: list[str] = []
+                while i < len(lines):
+                    if re.match(rf"^{re.escape(fchar)}{{{flen},}}\s*$", lines[i]):
+                        i += 1
+                        break
+                    body.append(lines[i])
+                    i += 1
+                diagram_idx += 1
+                mmd_path = workspace / f"mermaid_{diagram_idx}.mmd"
+                png_path = workspace / f"mermaid_{diagram_idx}.png"
+                mmd_path.write_text("".join(body), encoding="utf-8")
+                completed = run_tool(
+                    mmdc_exec,
+                    ["-i", str(mmd_path), "-o", str(png_path), "-t", "neutral", "-b", "white"],
+                    timeout=config.timeout,
+                    runner=runner,
+                )
+                rendered.append(
+                    {
+                        "diagram": diagram_idx,
+                        "returncode": completed.returncode,
+                        "stderr": completed.stderr.strip(),
+                    }
+                )
+                if completed.returncode != 0:
+                    detail = (
+                        completed.stderr.strip()
+                        or completed.stdout.strip()
+                        or f"mmdc exited {completed.returncode}"
+                    )
+                    raise ReadingError(f"Mermaid diagram #{diagram_idx} failed: {detail}")
+                out_lines.append(f"![Mermaid diagram {diagram_idx}]({png_path.name})\n")
+                continue
+            other_fence = re.match(r"^(`{3,}|~{3,})", line)
+            if other_fence:
+                marker = other_fence.group(1)
+                outer_fence = (marker[0], len(marker))
+        else:
+            fchar, flen = outer_fence
+            if re.match(rf"^{re.escape(fchar)}{{{flen},}}\s*$", line):
+                outer_fence = None
+        out_lines.append(line)
+        i += 1
+    return "".join(out_lines), rendered
+
+
+def _prepare_x3_markdown(
+    source: Path,
+    workspace: Path,
+    *,
+    title: str,
+    author: str | None,
+    config: ReadingConfig,
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> tuple[Path, list[str], list[dict[str, Any]]]:
+    """Stage an X3 .qmd document, pre-render Mermaid, preserve valid anchors, and copy local assets."""
+    content = _strip_frontmatter(source.read_text(encoding="utf-8"))
+    heading_anchors = _collect_heading_anchors(content)
+    warnings: list[str] = []
+    assets_dir = workspace / "assets"
+    assets_dir.mkdir(exist_ok=True)
+    asset_counter = 0
+
+    def replace_image(match: re.Match[str]) -> str:
+        nonlocal asset_counter
+        alt, target = match.group(1), match.group(2)
+        parsed = urllib.parse.urlparse(target)
+        if parsed.scheme in {"http", "https"}:
+            warnings.append(f"remote image omitted from EPUB: {target}")
+            return alt
+        if parsed.scheme or target.startswith("#"):
+            return match.group(0)
+        reference = (source.parent / parsed.path).resolve()
+        if not reference.is_file():
+            warnings.append(f"unresolved local image: {target}")
+            return alt
+        if reference.stat().st_size > config.max_asset_bytes:
+            warnings.append(f"local image exceeds asset size limit: {target}")
+            return alt
+        asset_counter += 1
+        staged_asset = assets_dir / f"asset_{asset_counter}_{reference.name}"
+        shutil.copy2(reference, staged_asset)
+        return f"![{alt}](assets/{staged_asset.name})"
+
+    def replace_link(match: re.Match[str]) -> str:
+        label, target = match.group(1), match.group(2)
+        parsed = urllib.parse.urlparse(target)
+        if parsed.scheme:
+            return match.group(0)
+        if target.startswith("#"):
+            if target[1:] in heading_anchors:
+                return match.group(0)
+            warnings.append(f"local anchor omitted from single-file EPUB: {target}")
+            return label
+        reference = (source.parent / parsed.path).resolve()
+        if reference.suffix.lower() in {".md", ".markdown"}:
+            warnings.append(f"chapter link omitted from single-file EPUB: {target}")
+            return label
+        if not reference.is_file():
+            warnings.append(f"unresolved local link: {target}")
+            return label
+        return match.group(0)
+
+    content = re.sub(r"!\[([^\]]*)\]\(([^)\s]+)(?:\s+[^)]*)?\)", replace_image, content)
+    content = re.sub(r"(?<!!)\[([^\]]+)\]\(([^)\s]+)(?:\s+[^)]*)?\)", replace_link, content)
+    content, mmdc_results = _render_top_level_mermaid(
+        content, workspace, config=config, runner=runner
+    )
+
+    css_path = workspace / "x3.css"
+    css_path.write_text(_X3_CSS, encoding="utf-8")
+    yaml_lines = [
+        "---",
+        f"title: {json.dumps(title)}",
+        'lang: "en-US"',
+        "toc: true",
+        "toc-depth: 3",
+        f"css: {css_path.name}",
+    ]
+    if author:
+        yaml_lines.append(f"author: {json.dumps(author)}")
+    yaml_lines.extend(["---", ""])
+    staged_qmd = workspace / f"{source.stem}.qmd"
+    staged_qmd.write_text("\n".join(yaml_lines) + content, encoding="utf-8")
+    return staged_qmd, warnings, mmdc_results
+
+
+def _convert_markdown_x3(
+    source: Path,
+    *,
+    title: str,
+    author: str | None,
+    config: ReadingConfig,
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> ConversionResult:
+    """Convert one local Markdown file to an X3-oriented EPUB via mmdc and Quarto --no-execute."""
+    output = output_path(
+        title,
+        str(source),
+        config,
+        options={"title": title, "author": author or "", "profile": "x3"},
+    )
+    config.output_dir.mkdir(parents=True, exist_ok=True)
+    result = ConversionResult(True, output, None, title, str(source), profile="x3")
+    quarto_exec = _resolve_executable(config.quarto, ("/Applications/quarto/bin/quarto",))
+
+    with tempfile.TemporaryDirectory(prefix="homeops-reading-x3-") as tmpdir:
+        workspace = Path(tmpdir)
+        try:
+            staged_qmd, warnings, mmdc_results = _prepare_x3_markdown(
+                source, workspace, title=title, author=author, config=config, runner=runner
+            )
+            result.warnings = warnings
+            result.tool_results["mmdc"] = mmdc_results
+            staged_epub = workspace / output.name
+            args = [
+                "render",
+                staged_qmd.name,
+                "--to",
+                "epub",
+                "--no-execute",
+                "--output",
+                staged_epub.name,
+            ]
+            completed = run_tool(
+                quarto_exec, args, timeout=config.timeout, cwd=workspace, runner=runner
+            )
+            result.tool_results["quarto"] = {
+                "returncode": completed.returncode,
+                "stderr": completed.stderr.strip(),
+            }
+            if completed.returncode:
+                detail = (
+                    completed.stderr.strip()
+                    or completed.stdout.strip()
+                    or f"quarto exited {completed.returncode}"
+                )
+                raise ReadingError(detail)
+            if not staged_epub.is_file():
+                raise ReadingError(f"quarto did not produce expected EPUB: {staged_epub.name}")
+            shutil.move(str(staged_epub), str(output))
+        except ReadingError as exc:
+            result.converted = False
+            result.output = None
+            result.error = str(exc)
+            result.metadata = _write_metadata(result, config.output_dir)
+            if output.exists():
+                output.unlink()
+            raise
+
+    result.metadata = _write_metadata(result, config.output_dir)
+    return result
+
+
 def convert_markdown(
     source: Path,
     *,
     title: str | None = None,
     author: str | None = None,
+    profile: str | None = None,
     config: ReadingConfig | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> ConversionResult:
+    if profile is not None and profile != "x3":
+        raise ReadingError(f"unsupported reading profile: {profile}")
     config = config or reading_config()
     source = _validate_source(source)
     title = title or source.stem.replace("-", " ").replace("_", " ").title()
+    if profile == "x3":
+        return _convert_markdown_x3(
+            source, title=title, author=author, config=config, runner=runner
+        )
     output = output_path(
         title,
         str(source),

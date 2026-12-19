@@ -35,16 +35,26 @@ def reading_markdown(
     output_dir: Path | None = typer.Option(None, "--output-dir"),
     title: str | None = typer.Option(None, "--title"),
     author: str | None = typer.Option(None, "--author"),
+    profile: str | None = typer.Option(
+        None, "--profile", help="Optional conversion profile (e.g. x3)."
+    ),
     pandoc: str = typer.Option("pandoc", "--pandoc"),
+    quarto: str = typer.Option("quarto", "--quarto"),
+    mmdc: str = typer.Option("mmdc", "--mmdc"),
 ) -> None:
     try:
         result = convert_markdown(
             source,
             title=title,
             author=author,
-            config=reading_config(output_dir=output_dir, pandoc=pandoc),
+            profile=profile,
+            config=reading_config(
+                output_dir=output_dir, pandoc=pandoc, quarto=quarto, mmdc=mmdc
+            ),
         )
         typer.echo(f"Converted EPUB: {result.output}")
+        if result.profile:
+            typer.echo(f"Profile: {result.profile}")
         typer.echo(f"Metadata: {result.metadata}")
     except ReadingError as exc:
         raise typer.BadParameter(str(exc)) from exc
